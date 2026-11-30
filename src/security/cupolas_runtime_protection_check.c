@@ -399,10 +399,11 @@ int cupolas_seccomp_enable(const cupolas_seccomp_config_t *manager)
         /* 默认拒绝却没有任何白名单：一旦装过滤器进程立即失去全部系统调用。 */
         return AIRY_EINVAL;
     }
-    if (bpf_count > 0 || !default_allow) {
-        if (airy_seccomp_install(bpf_rules, bpf_count, default_allow) != 0)
-            return AIRY_EINVAL;
-    }
+    /* 即使没有任何规则也安装过滤器：只有 arch 校验的过滤器仍是真实的
+     * 第二道门（/proc/self/status 的 Seccomp: 2），否则 enable_seccomp=1
+     * 却零规则时是静默 no-op，后续 deny 也不会生效。 */
+    if (airy_seccomp_install(bpf_rules, bpf_count, default_allow) != 0)
+        return AIRY_EINVAL;
 #endif
 
     return 0;
@@ -460,6 +461,12 @@ int cupolas_seccomp_add_rule(const char *syscall_name, uint32_t arg_index, const
                              uint64_t value, int action)
 {
     if (!syscall_name || !op)
+        return AIRY_EINVAL;
+
+    /* BPF 后端按 syscall 号整条判决，无法表达参数约束。若默默登记为整条
+     * 规则，调用方以为"仅当 arg 匹配才拦截"，实际会放宽/收紧整条系统调用：
+     * 显式拒绝，避免策略名不符实（需要参数级过滤时先扩展 airy_seccomp_install）。 */
+    if (op[0] != '\0' || arg_index != 0 || value != 0)
         return AIRY_EINVAL;
 
     airy_mtx_lock(&g_runtime_prot.lock);
