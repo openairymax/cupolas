@@ -92,6 +92,8 @@ typedef struct {
     size_t syscall_count; /**< Number of syscalls */
     const char **log_syscalls; /**< Syscalls to log */
     size_t log_count; /**< Log count */
+    const char **denied_syscalls; /**< Denied syscalls list */
+    size_t denied_count; /**< Denied syscall count */
 } cupolas_seccomp_config_t;
 
 /**
