@@ -300,7 +300,14 @@ safety_decision_t safety_guard_check(safety_guard_context_t *ctx, const safety_e
         snapshot = (guard_entry_t *)AIRY_CALLOC(guard_count, sizeof(*snapshot));
         if (!snapshot) {
             airy_mtx_unlock(&ctx->lock);
-            return SAFETY_DECISION_ALLOW;
+            /* 无法复制守卫表即无法判定，按拒绝处理（fail-closed）。 */
+            if (result) {
+                result->decision = SAFETY_DECISION_DENY;
+                snprintf(result->reason, sizeof(result->reason),
+                         "Safety guard snapshot allocation failed");
+                result->severity = SAFETY_SEVERITY_ERROR;
+            }
+            return SAFETY_DECISION_DENY;
         }
         __builtin_memcpy(snapshot, ctx->guards, guard_count * sizeof(*snapshot));
     }
@@ -484,21 +491,138 @@ chain_done:
     return final_decision;
 }
 
+/* 权限类型名：仅用于事件 action 与审计留痕，使授权判定可追溯。 */
+static const char *guard_type_name(safety_guard_type_t type)
+{
+    switch (type) {
+    case SAFETY_GUARD_PERMISSION:
+        return "permission";
+    case SAFETY_GUARD_INPUT:
+        return "input";
+    case SAFETY_GUARD_RESOURCE:
+        return "resource";
+    case SAFETY_GUARD_AUDIT:
+        return "audit";
+    case SAFETY_GUARD_RATE_LIMIT:
+        return "rate_limit";
+    case SAFETY_GUARD_CONTENT_FILTER:
+        return "content_filter";
+    case SAFETY_GUARD_DATA_FLOW:
+        return "data_flow";
+    case SAFETY_GUARD_CUSTOM:
+        return "custom";
+    case SAFETY_GUARD_FILE_READ:
+        return "file_read";
+    case SAFETY_GUARD_FILE_WRITE:
+        return "file_write";
+    case SAFETY_GUARD_NETWORK:
+        return "network";
+    case SAFETY_GUARD_TOOL_EXEC:
+        return "tool_exec";
+    case SAFETY_GUARD_MEMORY:
+        return "memory";
+    case SAFETY_GUARD_HOOK:
+        return "hook";
+    case SAFETY_GUARD_SYSTEM:
+        return "system";
+    case SAFETY_GUARD_PROCESS:
+        return "process";
+    case SAFETY_GUARD_IPC:
+        return "ipc";
+    case SAFETY_GUARD_SERVICE_DISCOVERY:
+        return "service_discovery";
+    case SAFETY_GUARD_CONFIG:
+        return "config";
+    case SAFETY_GUARD_LOGGING:
+        return "logging";
+    case SAFETY_GUARD_METRICS:
+        return "metrics";
+    case SAFETY_GUARD_VERSION_CHECK:
+        return "version_check";
+    default:
+        return "unknown";
+    }
+}
+
 int safety_guard_check_permission(safety_guard_context_t *ctx, safety_guard_type_t guard_type,
                                   const char *agent_id, bool *allowed)
 {
     if (!ctx || !agent_id || !allowed)
         return AIRY_ERR_INVALID_PARAM;
 
+    /* 授权判定默认拒绝：无匹配守卫、守卫全部停用或任一守卫非 ALLOW 都不得
+     * 视为已授权。旧实现忽略 guard_type、以通用事件走全表检查，空表时恒
+     * ALLOW，插件声明的权限因此形同虚设。 */
+    *allowed = false;
+
     safety_event_t event;
     __builtin_memset(&event, 0, sizeof(event));
     event.type = SAFETY_EVENT_ACCESS_REQUEST;
     snprintf(event.subject, sizeof(event.subject), "%s", agent_id);
-    snprintf(event.action, sizeof(event.action), "check_permission");
+    snprintf(event.action, sizeof(event.action), "%s", guard_type_name(guard_type));
 
-    safety_result_t result;
-    safety_decision_t decision = safety_guard_check(ctx, &event, &result);
+    airy_mtx_lock(&ctx->lock);
+    bool stopped = ctx->emergency_stopped;
+    size_t match_count = 0;
+    guard_entry_t *snapshot = NULL;
+    if (!stopped) {
+        for (size_t i = 0; i < ctx->guard_count; i++) {
+            if (ctx->guards[i].descriptor.type == guard_type)
+                match_count++;
+        }
+        if (match_count > 0) {
+            snapshot = (guard_entry_t *)AIRY_CALLOC(match_count, sizeof(*snapshot));
+            if (snapshot) {
+                size_t j = 0;
+                for (size_t i = 0; i < ctx->guard_count; i++) {
+                    if (ctx->guards[i].descriptor.type == guard_type)
+                        snapshot[j++] = ctx->guards[i];
+                }
+            } else {
+                match_count = 0;
+            }
+        }
+    }
+    airy_mtx_unlock(&ctx->lock);
 
-    *allowed = (decision == SAFETY_DECISION_ALLOW || decision == SAFETY_DECISION_CONDITIONAL);
+    if (stopped || match_count == 0) {
+        AIRY_FREE(snapshot);
+        return 0;
+    }
+
+    size_t evaluated = 0;
+    bool grant = true;
+    for (size_t i = 0; i < match_count; i++) {
+        guard_entry_t *entry = &snapshot[i];
+        if (!entry->descriptor.enabled)
+            continue;
+
+        safety_result_t guard_result;
+        __builtin_memset(&guard_result, 0, sizeof(guard_result));
+
+        safety_decision_t decision;
+        if (entry->check_fn) {
+            decision =
+                entry->check_fn(&entry->descriptor, &event, &guard_result, entry->user_data);
+        } else {
+            default_check_fn_t default_fn = get_default_check_fn(guard_type);
+            decision = default_fn ? default_fn(&entry->descriptor, &event, &guard_result)
+                                  : SAFETY_DECISION_ALLOW;
+        }
+        evaluated++;
+
+        if (entry->descriptor.audit_enabled)
+            safety_guard_record_audit(ctx, &event, &guard_result, entry->descriptor.name);
+
+        if (decision != SAFETY_DECISION_ALLOW) {
+            grant = false;
+            break;
+        }
+    }
+
+    AIRY_FREE(snapshot);
+
+    /* 有守卫但全部停用：该能力未被授予，按拒绝处理（fail-closed）。 */
+    *allowed = grant && evaluated > 0;
     return 0;
 }
