@@ -187,6 +187,17 @@ int cupolas_runtime_protect_enable(const cupolas_runtime_protect_config_t *manag
             return result;
     }
 
+    /* CFI 注册表启动自检：登记一个内部目标并验证一次，使 CFI 校验进入
+     * 真实启用路径（此前 cfi_verify_transfer 全仓零调用）。 */
+    {
+        static int cfi_probe;
+        void *probe_target = (void *)&cupolas_record_violation;
+        if (cupolas_cfi_register_target((void *)&cfi_probe, probe_target) != 0)
+            return AIRY_EINVAL;
+        if (cupolas_cfi_verify_transfer((void *)&cfi_probe, probe_target) != 1)
+            return AIRY_EINVAL;
+    }
+
     if (g_runtime_prot.manager.seccomp.enable_seccomp) {
         int result = cupolas_seccomp_enable(&g_runtime_prot.manager.seccomp);
         if (result != 0)

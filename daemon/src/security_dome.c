@@ -18,6 +18,7 @@
 #include "cupolas_entitlements.h"
 #include "cupolas_error.h"
 #include "cupolas_network_security.h"
+#include "cupolas_runtime_protection.h"
 #include "cupolas_vault.h"
 #include "daemon_security.h"
 #include "svc_logger.h"
@@ -271,6 +272,39 @@ static airy_err_t dome_bootstrap(const char *daemon_name, int pep_mode)
         return cupolas_err;
     }
 
+#ifndef _WIN32
+    /* 运行时防护生产接入：安装真实 seccomp BPF 拒绝清单（默认放行未列出
+     * syscall）。此前 cupolas_runtime_protect_enable 全仓零生产调用，
+     * 宣称的 seccomp 沙箱是空壳。AIRY_CUPOLAS_RUNTIME_PROTECT=0 可关闭。 */
+    {
+        const char *rtp_off = getenv("AIRY_CUPOLAS_RUNTIME_PROTECT");
+        if (!rtp_off || strcmp(rtp_off, "0") != 0) {
+            static const char *const rtp_denied[] = {"ptrace", "bpf",   "mount", "umount2",
+                                                     "unshare", "setns", "init_module"};
+            cupolas_runtime_protect_config_t rtp_cfg;
+            memset(&rtp_cfg, 0, sizeof(rtp_cfg));
+            rtp_cfg.level = CUPOLAS_PROTECT_BASIC;
+            rtp_cfg.seccomp.enable_seccomp = true;
+            rtp_cfg.seccomp.enable_seccomp_bpf = true;
+            rtp_cfg.seccomp.default_action = 0; /* 默认放行 */
+            rtp_cfg.seccomp.denied_syscalls = rtp_denied;
+            rtp_cfg.seccomp.denied_count = sizeof(rtp_denied) / sizeof(rtp_denied[0]);
+
+            int rtp_rc = cupolas_runtime_protect_enable(&rtp_cfg);
+            if (rtp_rc != 0) {
+                SVC_LOG_ERROR("dome_bootstrap: runtime protection FAILED for daemon='%s' "
+                              "(rc=%d) — refusing to run without seccomp denial list",
+                              daemon_name, rtp_rc);
+                (void)cupolas_cleanup();
+                return AIRY_ERR_STATE_ERROR;
+            }
+            SVC_LOG_INFO("dome_bootstrap: runtime protection (seccomp BPF + CFI) enabled "
+                         "for daemon='%s'",
+                         daemon_name);
+        }
+    }
+#endif
+
     if (pep_mode) {
         /* PEP 最小 guard：本地 vault/entitlements/netsec 不初始化，
          * 由 PDP（cupolas_d）集中持有，PEP 经 RPC 转发访问。 */
@@ -337,6 +371,7 @@ void daemon_dome_cleanup(void)
     }
 
     cupolas_flush_audit_log();
+    cupolas_runtime_protect_cleanup();
     cupolas_cleanup();
     daemon_security_shutdown();
     g_dome_initialized = 0;

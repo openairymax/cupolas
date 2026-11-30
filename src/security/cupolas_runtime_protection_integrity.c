@@ -219,7 +219,8 @@ static int rtp_fail(int rc, const char *detail)
     cupolas_record_violation(CUPOLAS_VIOLATION_INTEGRITY, detail, NULL);
 
     void (*cb)(int) = g_runtime_prot.integrity_callback;
-    if (cb)
+    /* 间接调用前做 CFI 目标校验：未登记/被篡改的目标不执行。 */
+    if (cb && cupolas_cfi_verify_transfer(&g_runtime_prot.integrity_callback, (void *)cb) == 1)
         cb(rc);
     return rc;
 }
@@ -380,6 +381,10 @@ int cupolas_integ_set_cb(void (*callback)(int result))
     airy_mtx_lock(&g_runtime_prot.lock);
     g_runtime_prot.integrity_callback = callback;
     airy_mtx_unlock(&g_runtime_prot.lock);
+
+    /* 登记为合法 CFI 目标；rtp_fail 调用前会验证该转移。 */
+    if (callback)
+        (void)cupolas_cfi_register_target(&g_runtime_prot.integrity_callback, (void *)callback);
     return 0;
 }
 
