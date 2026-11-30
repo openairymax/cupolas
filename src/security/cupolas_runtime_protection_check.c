@@ -400,7 +400,7 @@ int cupolas_seccomp_enable(const cupolas_seccomp_config_t *manager)
         return AIRY_EINVAL;
     }
     if (bpf_count > 0 || !default_allow) {
-        if (airy_native_seccomp_install(bpf_rules, bpf_count, default_allow) != 0)
+        if (airy_seccomp_install(bpf_rules, bpf_count, default_allow) != 0)
             return AIRY_EINVAL;
     }
 #endif
