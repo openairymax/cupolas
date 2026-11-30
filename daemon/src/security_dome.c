@@ -282,7 +282,7 @@ static airy_err_t dome_bootstrap(const char *daemon_name, int pep_mode)
             static const char *const rtp_denied[] = {"ptrace", "bpf",   "mount", "umount2",
                                                      "unshare", "setns", "init_module"};
             cupolas_runtime_protect_config_t rtp_cfg;
-            memset(&rtp_cfg, 0, sizeof(rtp_cfg));
+            AIRY_MEMSET(&rtp_cfg, 0, sizeof(rtp_cfg));
             rtp_cfg.level = CUPOLAS_PROTECT_BASIC;
             rtp_cfg.seccomp.enable_seccomp = true;
             rtp_cfg.seccomp.enable_seccomp_bpf = true;
