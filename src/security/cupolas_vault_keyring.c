@@ -58,7 +58,7 @@ static int kr_ensure_dir(const char *path)
     len = strlen(path);
     if (len >= sizeof(tmp))
         return -1;
-    memcpy(tmp, path, len + 1);
+    __builtin_memcpy(tmp, path, len + 1);
 
     for (size_t i = 1; i < len; i++) {
         if (tmp[i] != '/' && tmp[i] != '\\')
@@ -222,7 +222,7 @@ static int keyring_file_load(const char *vault_id, char **out_secret)
     char *s = (char *)AIRY_MALLOC(total + 1);
     if (!s)
         return -1;
-    memcpy(s, buf, total);
+    __builtin_memcpy(s, buf, total);
     s[total] = '\0';
     *out_secret = s;
     return 0;
@@ -392,7 +392,7 @@ static int secret_service_load(const char *vault_id, char **out_secret)
     char *s = (char *)AIRY_MALLOC(len + 1);
     if (!s)
         return -1;
-    memcpy(s, buf, len);
+    __builtin_memcpy(s, buf, len);
     s[len] = '\0';
     *out_secret = s;
     return 0;
