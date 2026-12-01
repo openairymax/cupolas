@@ -412,6 +412,29 @@ dpolicy_effect_t dpolicy_eval_match(dpolicy_engine_t *engine, const char *subjec
     return result;
 }
 
+dpolicy_effect_t dpolicy_eval_staged_match(dpolicy_engine_t *engine, const char *subject,
+                                           const char *action, const char *resource,
+                                           int *matched)
+{
+    if (matched)
+        *matched = 0;
+    if (!engine || !subject || !action || !resource)
+        return DPOLICY_EFFECT_DENY;
+
+    airy_mtx_lock(&engine->lock);
+    dpolicy_effect_t result = DPOLICY_EFFECT_ALLOW;
+    if (engine->staged_valid && engine->staged_count > 0) {
+        int hit = 0;
+
+        result = eval_rules(engine, engine->staged, engine->staged_count, subject, action,
+                            resource, &hit);
+        if (matched)
+            *matched = hit;
+    }
+    airy_mtx_unlock(&engine->lock);
+    return result;
+}
+
 /* ── 冲突检测与消解 ───────────────────────────────────────────────── */
 
 /* 锁内收集给定规则集的重叠异效对（live / staged 共用） */

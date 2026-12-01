@@ -21,6 +21,7 @@
  */
 
 #include "airy_memory.h"
+#include "daemon_platform_ext.h"
 #include "error.h"
 #include "cupolas_d_internal.h"
 
@@ -86,18 +87,11 @@ static void broadcast_epoch(uint64_t epoch)
     (void)sp;
     (void)req;
 #else
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    /* O-105：AF_UNIX 端点填充/超长判定统一走 platform 辅助，
+     * 不再本地 snprintf 截断（截断会让 connect 指向另一 inode）。 */
+    airy_sock_t fd = airy_sock_conn_unix(sp, 1000);
     if (fd < 0) {
-        SVC_LOG_WARN("policy: socket() failed, epoch broadcast skipped");
-        return;
-    }
-    struct sockaddr_un addr;
-    AIRY_MEMSET(&addr, 0, sizeof(addr));
-    addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sp);
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         SVC_LOG_WARN("policy: notify_d unreachable, epoch broadcast skipped");
-        close(fd);
         return;
     }
     (void)send(fd, req, strlen(req), 0);

@@ -56,6 +56,18 @@ typedef struct {
 
 int svc_canary_stat(svc_canary_snap_t *out);
 
+/* O-100 shadow comparison sample: evaluates the live rule set against the
+ * staged set and accumulates agreement metrics; no-op unless the canary
+ * state machine is in SHADOW. Implemented in svc_canary.c, which is only
+ * linked when products/canary is mounted — the service library therefore
+ * reaches it through a hook registered at canary start-up instead of a
+ * direct symbol reference (a missing optional component must stay
+ * linkable, not just compilable). */
+typedef int (*cupolas_shadow_sample_fn)(const char *subject, const char *action,
+                                        const char *resource);
+void cupolas_service_set_shadow_sampler(cupolas_shadow_sample_fn fn);
+int svc_canary_shadow_sample(const char *subject, const char *action, const char *resource);
+
 #ifdef __cplusplus
 }
 #endif

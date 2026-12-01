@@ -25,6 +25,7 @@
  */
 
 #include "cupolas_service.h"
+#include "cupolas_d_internal.h"
 
 #include "cupolas.h"
 #include "cupolas_entitlements.h"
@@ -66,6 +67,16 @@ void cupolas_set_dpolicy(cupolas_service_t *svc, struct dpolicy_engine_s *dpolic
     svc->dpolicy = dpolicy;
 }
 
+/* O-100：影子采样钩子。canary 为可换件，未挂载时 svc_canary.c 不参与
+ * 链接；服务库只持函数指针，由 canary 启动时注册，避免对可选件产生
+ * 硬符号依赖。 */
+static cupolas_shadow_sample_fn g_shadow_sample;
+
+void cupolas_service_set_shadow_sampler(cupolas_shadow_sample_fn fn)
+{
+    g_shadow_sample = fn;
+}
+
 cupolas_service_t *cupolas_service_create(const char *config_path)
 {
     cupolas_service_t *svc = AIRY_CALLOC(1, sizeof(cupolas_service_t));
@@ -105,6 +116,12 @@ int cupolas_service_check_permission(cupolas_service_t *svc,
      * （含显式 DENY，deny-wins）；未命中回退基础 ACL（下面原链路）。
      * 空运行集跳过评估：未加载动态策略时行为与既往完全一致（零回归）。 */
     dpolicy_engine_t *dp = svc->dpolicy;
+    if (dp && g_shadow_sample) {
+        /* O-100：C1 影子期对真实流量做双集对比采样（旧运行集 vs 待激活
+         * 暂存集）。服务层此处不持引擎锁，回调内再入评估不会自锁；
+         * 非 SHADOW 态内部即旁路（零开销）。 */
+        (void)g_shadow_sample(params->agent_id, params->action, params->resource);
+    }
     if (dp && dpolicy_engine_get_rule_count(dp) > 0) {
         int matched = 0;
         dpolicy_effect_t eff = dpolicy_eval_match(dp, params->agent_id, params->action,
