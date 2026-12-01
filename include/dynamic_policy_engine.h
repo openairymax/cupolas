@@ -114,6 +114,13 @@ dpolicy_effect_t dpolicy_eval_match(dpolicy_engine_t *engine, const char *subjec
                                            const char *action, const char *resource,
                                            const char *context_json, int *matched);
 
+/* 暂存集只读评估（O-100 影子对比用）：对 dpolicy_stage_json 载入但尚未
+ * activate 的规则集求值，matched=0 表示暂存集为空/无命中。锁外调用，
+ * 不改变运行集、epoch 与灰度会话状态。 */
+dpolicy_effect_t dpolicy_eval_staged_match(dpolicy_engine_t *engine, const char *subject,
+                                           const char *action, const char *resource,
+                                           int *matched);
+
 int dpolicy_engine_detect_conflicts(dpolicy_engine_t *engine, dpolicy_conflict_t **conflicts,
                                     size_t *conflict_count);
 
