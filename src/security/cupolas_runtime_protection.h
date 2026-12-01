@@ -377,6 +377,15 @@ int cupolas_seccomp_add_rule(const char *syscall_name, uint32_t arg_index, const
 int cupolas_seccomp_check(const char *syscall_name);
 
 /**
+ * @brief Verify the in-process seccomp policy table after the BPF filter
+ *        has been installed
+ * @return 0 if every rule's action matches the decision table, -1 otherwise
+ * @note Called by cupolas_runtime_protect_enable() right after installation;
+ *       deliberately does not update statistics or record violations.
+ */
+int cupolas_seccomp_verify_policy(void);
+
+/**
  * @brief Get seccomp statistics
  * @param[out] allowed Number of allowed syscalls
  * @param[out] denied Number of denied syscalls

@@ -202,6 +202,10 @@ int cupolas_runtime_protect_enable(const cupolas_runtime_protect_config_t *manag
         int result = cupolas_seccomp_enable(&g_runtime_prot.manager.seccomp);
         if (result != 0)
             return result;
+        /* 安装后自检：策略表逐条与决策结果对齐，否则拒绝宣称防护已启用
+         * （O-75：seccomp 检查曾全仓零调用）。 */
+        if (cupolas_seccomp_verify_policy() != 0)
+            return AIRY_EINVAL;
     }
 
     if (g_runtime_prot.manager.integrity.enable_code_integrity ||

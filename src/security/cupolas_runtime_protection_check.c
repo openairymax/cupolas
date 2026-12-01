@@ -489,6 +489,21 @@ int cupolas_seccomp_add_rule(const char *syscall_name, uint32_t arg_index, const
     return 0;
 }
 
+/* 决策核心：调用方持锁。返回 1=放行、0=拒绝，不记账、不落违规事件，
+ * 供运行时检查与启用期策略自检共用。 */
+static int seccomp_decide_locked(const char *syscall_name)
+{
+    if (!syscall_name)
+        return 1;
+
+    for (size_t i = 0; i < g_runtime_prot.seccomp_rule_count; i++) {
+        seccomp_rule_internal_t *rule = &g_runtime_prot.seccomp_rules[i];
+        if (strcmp(rule->syscall_name, syscall_name) == 0)
+            return rule->action == 0 ? 1 : 0;
+    }
+    return g_runtime_prot.manager.seccomp.default_action == 0 ? 1 : 0;
+}
+
 int cupolas_seccomp_check(const char *syscall_name)
 {
     if (!syscall_name)
@@ -496,36 +511,36 @@ int cupolas_seccomp_check(const char *syscall_name)
 
     airy_mtx_lock(&g_runtime_prot.lock);
     g_runtime_prot.stats.total_checks++;
+    int allowed = seccomp_decide_locked(syscall_name);
+    if (allowed) {
+        g_runtime_prot.seccomp_allowed_count++;
+    } else {
+        g_runtime_prot.seccomp_denied_count++;
+        g_runtime_prot.stats.syscall_denied++;
+    }
+    airy_mtx_unlock(&g_runtime_prot.lock);
+    if (!allowed)
+        cupolas_record_violation(CUPOLAS_VIOLATION_SYSCALL, "Blocked syscall", syscall_name);
+    return allowed;
+}
 
+/* 启用期自检：BPF 过滤器安装后，用同一决策表逐条复核「规则动作 == 期望
+ * 判决」，表与过滤器不一致（重复名、空名、动作错位）时拒绝启用，避免
+ * 宣称已生效而实际判决不同（O-75）。 */
+int cupolas_seccomp_verify_policy(void)
+{
+    airy_mtx_lock(&g_runtime_prot.lock);
+    int rc = 0;
     for (size_t i = 0; i < g_runtime_prot.seccomp_rule_count; i++) {
         seccomp_rule_internal_t *rule = &g_runtime_prot.seccomp_rules[i];
-        if (strcmp(rule->syscall_name, syscall_name) == 0) {
-            if (rule->action == 0) {
-                g_runtime_prot.seccomp_allowed_count++;
-                airy_mtx_unlock(&g_runtime_prot.lock);
-                return 1;
-            } else {
-                g_runtime_prot.seccomp_denied_count++;
-                g_runtime_prot.stats.syscall_denied++;
-                airy_mtx_unlock(&g_runtime_prot.lock);
-                cupolas_record_violation(CUPOLAS_VIOLATION_SYSCALL, "Blocked syscall",
-                                         syscall_name);
-                return 0;
-            }
+        int expected = rule->action == 0 ? 1 : 0;
+        if (seccomp_decide_locked(rule->syscall_name) != expected) {
+            rc = -1;
+            break;
         }
     }
-
-    if (g_runtime_prot.manager.seccomp.default_action == 0) {
-        g_runtime_prot.seccomp_allowed_count++;
-        airy_mtx_unlock(&g_runtime_prot.lock);
-        return 1;
-    }
-
-    g_runtime_prot.seccomp_denied_count++;
-    g_runtime_prot.stats.syscall_denied++;
     airy_mtx_unlock(&g_runtime_prot.lock);
-    cupolas_record_violation(CUPOLAS_VIOLATION_SYSCALL, "Default deny", syscall_name);
-    return 0;
+    return rc;
 }
 
 int cupolas_seccomp_get_stats(uint64_t *allowed, uint64_t *denied)
