@@ -496,7 +496,7 @@ int cupolas_keyring_delete(const char *vault_id)
     return keyring_file_delete(vault_id);
 }
 
-/* 公共便捷封装（cupolas_vault.h 声明）：remember/forget。 */
+/* 公共便捷封装（cupolas_vault.h 声明）：remember/forget/backend_name。 */
 int cupolas_vault_keyring_remember(const char *vault_id, const char *secret)
 {
     return cupolas_keyring_store(vault_id, secret);
@@ -505,4 +505,9 @@ int cupolas_vault_keyring_remember(const char *vault_id, const char *secret)
 int cupolas_vault_keyring_forget(const char *vault_id)
 {
     return cupolas_keyring_delete(vault_id);
+}
+
+const char *cupolas_vault_keyring_backend_name(void)
+{
+    return cupolas_keyring_backend_name();
 }
