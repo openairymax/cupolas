@@ -178,6 +178,7 @@ if(AIRY_HAS_OPENSSL)
     list(APPEND CUPOLAS_SOURCES
         src/security/cupolas_signature.c
         src/security/cupolas_vault.c
+        src/security/cupolas_vault_keyring.c
         src/security/cupolas_vault_credential.c
         src/security/cupolas_vault_access.c
         src/security/cupolas_vault_metadata.c
@@ -224,6 +225,7 @@ set(CUPOLAS_HEADERS
     src/workbench/workbench_limits.h
     src/security/cupolas_signature.h
     src/security/cupolas_vault.h
+    src/security/cupolas_vault_keyring.h
     src/security/cupolas_vault_internal.h
     src/security/cupolas_entitlements.h
     src/security/cupolas_entitlements_internal.h
@@ -584,4 +586,9 @@ install(FILES ${CUPOLAS_HEADERS}
 
 install(FILES include/cupolas.h
     DESTINATION include
+)
+
+# O-6：交付 PDP 策略基线工件，落点与运行期 airy_config_dir()/cupolas 对齐。
+install(FILES config/policy_baseline.yaml
+    DESTINATION config/cupolas
 )

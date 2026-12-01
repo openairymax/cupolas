@@ -201,6 +201,16 @@ size_t safety_guard_get_audit_count(safety_guard_context_t *ctx);
 int safety_guard_check_permission(safety_guard_context_t *ctx, safety_guard_type_t guard_type,
                                   const char *agent_id, bool *allowed);
 
+/**
+ * @brief 带显式授权标志的权限检查（O-35）。
+ *
+ * flags 透传到 safety_event_t.flags；上游策略已完成授权时可传
+ * SAFETY_EVENT_FLAG_AUTHORIZED，默认权限守卫据此放行。未置位即默认拒绝。
+ */
+int safety_guard_check_permission_ex(safety_guard_context_t *ctx,
+                                     safety_guard_type_t guard_type, const char *agent_id,
+                                     uint32_t flags, bool *allowed);
+
 #endif /* AIRY_ENABLE_V2_API */
 #ifdef __cplusplus
 }

@@ -17,19 +17,25 @@
 #include "airy_memory.h"
 #include "string_compat.h"
 #include "config_unified.h"
+#include "error.h"
 
 #include <stdio.h>
 #include <string.h>
 
 /**
  * @brief Default permission check (SAFETY_GUARD_PERMISSION)
- * Checks whether agent_id is allowed to perform the given operation
+ *
+ * O-35：默认拒绝。仅当上游策略引擎显式置位 SAFETY_EVENT_FLAG_AUTHORIZED
+ * 且主体/动作齐备时才放行；未显式授权一律 DENY，避免插件默认权限守卫恒
+ * ALLOW 使权限声明形同虚设。
  */
-static safety_decision_t default_permission_check(const safety_guard_descriptor_t *guard,
+static safety_decision_t default_permission_check(safety_guard_context_t *ctx,
+                                                  const safety_guard_descriptor_t *guard,
                                                   const safety_event_t *event,
                                                   safety_result_t *result)
 {
     (void)guard;
+    (void)ctx;
 
     if (event->subject[0] == '\0' || event->action[0] == '\0') {
         if (result) {
@@ -37,6 +43,17 @@ static safety_decision_t default_permission_check(const safety_guard_descriptor_
             snprintf(result->reason, sizeof(result->reason),
                      "Permission denied: empty subject or action");
             result->severity = SAFETY_SEVERITY_ERROR;
+        }
+        return SAFETY_DECISION_DENY;
+    }
+
+    if ((event->flags & SAFETY_EVENT_FLAG_AUTHORIZED) == 0u) {
+        if (result) {
+            result->decision = SAFETY_DECISION_DENY;
+            snprintf(result->reason, sizeof(result->reason),
+                     "Permission denied: %s → %s not explicitly authorized",
+                     event->subject, event->action);
+            result->severity = SAFETY_SEVERITY_WARNING;
         }
         return SAFETY_DECISION_DENY;
     }
@@ -50,22 +67,47 @@ static safety_decision_t default_permission_check(const safety_guard_descriptor_
     return SAFETY_DECISION_ALLOW;
 }
 
+/* O-36：服务端配额判定。首次见到 key 时写入内置默认配额，随后按该配额
+ * 检查并消费；调用方自填的 event->flags 不参与放行判定。 */
+static bool guard_quota_allow(safety_guard_context_t *ctx, const char *key,
+                              int64_t requested, int64_t default_limit, uint64_t window_ms)
+{
+    bool allowed = false;
+
+    if (!ctx || !key || !key[0])
+        return false;
+
+    if (safety_guard_consume_quota(ctx, key, 0) == AIRY_ERR_NOT_FOUND)
+        (void)safety_guard_set_quota(ctx, key, default_limit, window_ms);
+
+    if (safety_guard_check_quota(ctx, key, requested, &allowed) != 0 || !allowed)
+        return false;
+    if (safety_guard_consume_quota(ctx, key, requested) != 0)
+        return false;
+    return true;
+}
+
 /**
  * @brief Default rate-limit check (SAFETY_GUARD_RATE_LIMIT)
- * Checks tool-call frequency against the registered quota system. Per-agent
- * limits are configured via safety_guard_set_quota(). This default
- * implementation inspects the rate-limit flag in event->flags.
+ *
+ * O-36：不再读取调用方自填的 RATE_LIMITED 标志；改为按服务端配额判定，
+ * 首次见到主体时以内置默认值（1000 次 / 60s）建立配额并持续消费。
  */
-static safety_decision_t default_rate_limit_check(const safety_guard_descriptor_t *guard,
+static safety_decision_t default_rate_limit_check(safety_guard_context_t *ctx,
+                                                  const safety_guard_descriptor_t *guard,
                                                   const safety_event_t *event,
                                                   safety_result_t *result)
 {
+    char key[SAFETY_MAX_SUBJECT_LEN + 8];
+
     (void)guard;
-    if (event->flags & 0x01) { /* RATE_LIMITED flag */
+    snprintf(key, sizeof(key), "rate:%s", event->subject);
+
+    if (!guard_quota_allow(ctx, key, 1, 1000, 60000u)) {
         if (result) {
             result->decision = SAFETY_DECISION_DENY;
-            snprintf(result->reason, sizeof(result->reason), "Rate limit exceeded for %s",
-                     event->subject);
+            snprintf(result->reason, sizeof(result->reason),
+                     "Rate limit exceeded for %s (server-side quota)", event->subject);
             result->severity = SAFETY_SEVERITY_WARNING;
         }
         return SAFETY_DECISION_DENY;
@@ -82,11 +124,13 @@ static safety_decision_t default_rate_limit_check(const safety_guard_descriptor_
  * @brief Default content-filter check (SAFETY_GUARD_CONTENT_FILTER)
  * Checks the input content for sensitive/dangerous patterns
  */
-static safety_decision_t default_content_filter_check(const safety_guard_descriptor_t *guard,
+static safety_decision_t default_content_filter_check(safety_guard_context_t *ctx,
+                                                      const safety_guard_descriptor_t *guard,
                                                       const safety_event_t *event,
                                                       safety_result_t *result)
 {
     (void)guard;
+    (void)ctx;
 
     if (event->context && event->context_size > 0) {
         const char *content = (const char *)event->context;
@@ -119,10 +163,12 @@ static safety_decision_t default_content_filter_check(const safety_guard_descrip
  * @brief Default input check (SAFETY_GUARD_INPUT)
  * Checks the validity of the input parameters
  */
-static safety_decision_t default_input_check(const safety_guard_descriptor_t *guard,
+static safety_decision_t default_input_check(safety_guard_context_t *ctx,
+                                             const safety_guard_descriptor_t *guard,
                                              const safety_event_t *event, safety_result_t *result)
 {
     (void)guard;
+    (void)ctx;
 
     if (event->context_size > (1024 * 1024)) {
         if (result) {
@@ -144,39 +190,40 @@ static safety_decision_t default_input_check(const safety_guard_descriptor_t *gu
 /**
  * @brief Default resource check (SAFETY_GUARD_RESOURCE)
  *
- * Resource validation based on event data:
- * 1. Resource-exhaustion flag in event->flags (bit 1 = RESOURCE_EXHAUSTED)
- * 2. context_size against the per-operation limit (100MB)
- * 3. resource field against the list of restricted resources
- *
- * Note: the default check signature has no context, so ctx->quotas is not
- * reachable here. Precise quota checks are done via
- * safety_guard_check_quota() or a registered custom check_fn (passing ctx
- * as user_data).
+ * O-36：不再依赖调用方自填的 RESOURCE_EXHAUSTED 标志。资源判定全部由
+ * 服务端配置决定：
+ * 1. 单次操作 context_size 上限（100MB）
+ * 2. 服务端配额（首次自动建立：每主体 100MB / 60s）
+ * 3. 受限资源清单
  */
-static safety_decision_t default_resource_check(const safety_guard_descriptor_t *guard,
+static safety_decision_t default_resource_check(safety_guard_context_t *ctx,
+                                                const safety_guard_descriptor_t *guard,
                                                 const safety_event_t *event,
                                                 safety_result_t *result)
 {
+    char key[SAFETY_MAX_SUBJECT_LEN + 8];
+    const size_t MAX_RESOURCE_OP_SIZE = 100 * 1024 * 1024;
+
     (void)guard;
 
-    if (event->flags & 0x02) {
-        if (result) {
-            result->decision = SAFETY_DECISION_DENY;
-            snprintf(result->reason, sizeof(result->reason),
-                     "Resource exhausted: %s flagged as over limit", event->resource);
-            result->severity = SAFETY_SEVERITY_ERROR;
-        }
-        return SAFETY_DECISION_DENY;
-    }
-
-    const size_t MAX_RESOURCE_OP_SIZE = 100 * 1024 * 1024;
     if (event->context_size > MAX_RESOURCE_OP_SIZE) {
         if (result) {
             result->decision = SAFETY_DECISION_DENY;
             snprintf(result->reason, sizeof(result->reason),
                      "Resource operation too large: %zu bytes (max %zu)", event->context_size,
                      MAX_RESOURCE_OP_SIZE);
+            result->severity = SAFETY_SEVERITY_ERROR;
+        }
+        return SAFETY_DECISION_DENY;
+    }
+
+    snprintf(key, sizeof(key), "res:%s", event->subject);
+    if (!guard_quota_allow(ctx, key, (int64_t)event->context_size,
+                           (int64_t)MAX_RESOURCE_OP_SIZE, 60000u)) {
+        if (result) {
+            result->decision = SAFETY_DECISION_DENY;
+            snprintf(result->reason, sizeof(result->reason),
+                     "Resource quota exceeded for %s (server-side quota)", event->subject);
             result->severity = SAFETY_SEVERITY_ERROR;
         }
         return SAFETY_DECISION_DENY;
@@ -221,10 +268,12 @@ static safety_decision_t default_resource_check(const safety_guard_descriptor_t 
  * 2. Mark the audit result for the orchestrator to record
  * 3. Always return ALLOW (auditing does not block the business flow)
  */
-static safety_decision_t default_audit_check(const safety_guard_descriptor_t *guard,
+static safety_decision_t default_audit_check(safety_guard_context_t *ctx,
+                                             const safety_guard_descriptor_t *guard,
                                              const safety_event_t *event, safety_result_t *result)
 {
     (void)guard;
+    (void)ctx;
 
     if (event->subject[0] == '\0' || event->action[0] == '\0') {
         if (result) {
@@ -245,7 +294,8 @@ static safety_decision_t default_audit_check(const safety_guard_descriptor_t *gu
     return SAFETY_DECISION_ALLOW;
 }
 
-typedef safety_decision_t (*default_check_fn_t)(const safety_guard_descriptor_t *,
+typedef safety_decision_t (*default_check_fn_t)(safety_guard_context_t *,
+                                                const safety_guard_descriptor_t *,
                                                 const safety_event_t *, safety_result_t *);
 
 static default_check_fn_t get_default_check_fn(safety_guard_type_t type)
@@ -330,7 +380,7 @@ safety_decision_t safety_guard_check(safety_guard_context_t *ctx, const safety_e
 
             default_check_fn_t default_fn = get_default_check_fn(entry->descriptor.type);
             if (default_fn) {
-                decision = default_fn(&entry->descriptor, event, &guard_result);
+                decision = default_fn(ctx, &entry->descriptor, event, &guard_result);
             } else {
                 guard_result.decision = SAFETY_DECISION_ALLOW;
                 decision = SAFETY_DECISION_ALLOW;
@@ -444,7 +494,7 @@ safety_decision_t safety_guard_check_chain(safety_guard_context_t *ctx, const sa
             } else {
                 default_check_fn_t default_fn = get_default_check_fn(entry->descriptor.type);
                 if (default_fn) {
-                    decision = default_fn(&entry->descriptor, event, guard_result);
+                    decision = default_fn(ctx, &entry->descriptor, event, guard_result);
                 } else {
                     guard_result->decision = SAFETY_DECISION_ALLOW;
                     decision = SAFETY_DECISION_ALLOW;
@@ -544,8 +594,9 @@ static const char *guard_type_name(safety_guard_type_t type)
     }
 }
 
-int safety_guard_check_permission(safety_guard_context_t *ctx, safety_guard_type_t guard_type,
-                                  const char *agent_id, bool *allowed)
+int safety_guard_check_permission_ex(safety_guard_context_t *ctx,
+                                     safety_guard_type_t guard_type, const char *agent_id,
+                                     uint32_t flags, bool *allowed)
 {
     if (!ctx || !agent_id || !allowed)
         return AIRY_ERR_INVALID_PARAM;
@@ -558,6 +609,7 @@ int safety_guard_check_permission(safety_guard_context_t *ctx, safety_guard_type
     safety_event_t event;
     __builtin_memset(&event, 0, sizeof(event));
     event.type = SAFETY_EVENT_ACCESS_REQUEST;
+    event.flags = flags;
     snprintf(event.subject, sizeof(event.subject), "%s", agent_id);
     snprintf(event.action, sizeof(event.action), "%s", guard_type_name(guard_type));
 
@@ -606,7 +658,7 @@ int safety_guard_check_permission(safety_guard_context_t *ctx, safety_guard_type
                 entry->check_fn(&entry->descriptor, &event, &guard_result, entry->user_data);
         } else {
             default_check_fn_t default_fn = get_default_check_fn(guard_type);
-            decision = default_fn ? default_fn(&entry->descriptor, &event, &guard_result)
+            decision = default_fn ? default_fn(ctx, &entry->descriptor, &event, &guard_result)
                                   : SAFETY_DECISION_ALLOW;
         }
         evaluated++;
@@ -625,4 +677,11 @@ int safety_guard_check_permission(safety_guard_context_t *ctx, safety_guard_type
     /* 有守卫但全部停用：该能力未被授予，按拒绝处理（fail-closed）。 */
     *allowed = grant && evaluated > 0;
     return 0;
+}
+
+int safety_guard_check_permission(safety_guard_context_t *ctx, safety_guard_type_t guard_type,
+                                  const char *agent_id, bool *allowed)
+{
+    /* 默认不带显式授权位：未声明已授权的调用方按 fail-closed 拒绝。 */
+    return safety_guard_check_permission_ex(ctx, guard_type, agent_id, 0u, allowed);
 }

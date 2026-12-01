@@ -158,7 +158,7 @@ int cupolas_vault_lock(cupolas_vault_t *vault);
 /**
  * @brief Unlock a vault
  * @param[in] vault Vault context
- * @param[in] password Password
+ * @param[in] password Password (may be NULL: O-11 从 OS keyring 后端取回)
  * @return 0 on success, negative on failure
  * @note Thread-safe: Safe to call from multiple threads (but not concurrently with other
  * operations)
@@ -464,6 +464,27 @@ int cupolas_vault_generate_keypair(char *public_key_out, size_t *pub_len, char *
 int cupolas_vault_rotate_credential(cupolas_vault_t *vault, const char *cred_group,
                                     cupolas_vault_rotation_strategy_t strategy, char *selected_id,
                                     size_t id_buf_size);
+
+/**
+ * @brief O-11：查询当前生效的 OS keyring 后端名称。
+ * @return "secret-service" / "file"（0600 明确降级）/ "none"（静态字符串）
+ */
+const char *cupolas_vault_keyring_backend_name(void);
+
+/**
+ * @brief O-11：把 vault 引导口令写入 OS keyring 后端。
+ * @param[in] vault_id Vault identifier (BORROW)
+ * @param[in] secret   Plaintext secret (BORROW)
+ * @return 0 on success, negative on failure
+ */
+int cupolas_vault_keyring_remember(const char *vault_id, const char *secret);
+
+/**
+ * @brief O-11：从 OS keyring 后端删除 vault 引导口令。
+ * @param[in] vault_id Vault identifier (BORROW)
+ * @return 0 on success (missing entry treated as success), negative on failure
+ */
+int cupolas_vault_keyring_forget(const char *vault_id);
 
 #ifdef __cplusplus
 }
