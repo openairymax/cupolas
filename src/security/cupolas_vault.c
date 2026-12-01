@@ -13,6 +13,7 @@
 
 #include "airy_memory.h"
 #include "cupolas_vault_internal.h"
+#include "cupolas_vault_keyring.h"
 
 static vault_global_ctx_t g_vault_ctx = {0};
 
@@ -181,13 +182,40 @@ void cupolas_vault_cleanup(void)
     AIRY_MEMSET(&g_vault_ctx, 0, sizeof(g_vault_ctx));
 }
 
+/* O-11：口令缺席时从 OS keyring 读取，明文拷入调用方栈缓冲，堆副本立即擦除。 */
+static const char *vault_password_from_keyring(const char *vault_id, char *buf, size_t cap)
+{
+    char *loaded = NULL;
+    const char *result = NULL;
+
+    if (cupolas_keyring_load(vault_id, &loaded) == 0 && loaded && loaded[0]) {
+        size_t len = strlen(loaded);
+        if (len < cap) {
+            AIRY_MEMCPY(buf, loaded, len + 1);
+            result = buf;
+        }
+    }
+    if (loaded) {
+        AIRY_MEMSET(loaded, 0, strlen(loaded));
+        AIRY_FREE(loaded);
+    }
+    return result;
+}
+
 int cupolas_vault_open(const char *vault_id, const char *password, cupolas_vault_t **vault)
 {
+    char keyring_pw[256];
+    keyring_pw[0] = '\0';
+
     if (!vault_id || !vault) {
         AIRY_LOG_ERROR("cupolas_vault_open: NULL parameter - vault_id=%p, vault=%p", (void *)vault_id,
                   (void *)vault);
         return AIRY_ERR_UNKNOWN;
     }
+
+    /* O-11：未显式传入口令时，尝试从 OS keyring 后端取回引导口令。 */
+    if (!password)
+        password = vault_password_from_keyring(vault_id, keyring_pw, sizeof(keyring_pw));
 
     if (atomic_load(&g_vault_ctx.initialized) != VLT_INIT_COMPLETE) {
         cupolas_vault_init(NULL);
@@ -232,6 +260,7 @@ int cupolas_vault_open(const char *vault_id, const char *password, cupolas_vault
             AIRY_FREE(v->vault_id);
             AIRY_FREE(v);
             AIRY_LOG_ERROR("cupolas_vault_open: PBKDF2 key derivation failed for vault_id=%s", vault_id);
+            AIRY_MEMSET(keyring_pw, 0, sizeof(keyring_pw));
             return AIRY_ERR_UNKNOWN;
         }
 #else
@@ -239,11 +268,13 @@ int cupolas_vault_open(const char *vault_id, const char *password, cupolas_vault
         AIRY_FREE(v->entries);
         AIRY_FREE(v->vault_id);
         AIRY_FREE(v);
+        AIRY_MEMSET(keyring_pw, 0, sizeof(keyring_pw));
         return cupolas_VAULT_ERR_CRYPTO_UNAVAILABLE;
 #endif
         v->is_locked = false;
     }
 
+    AIRY_MEMSET(keyring_pw, 0, sizeof(keyring_pw));
     *vault = v;
     return 0;
 }
@@ -297,10 +328,23 @@ int cupolas_vault_lock(cupolas_vault_t *vault)
 
 int cupolas_vault_unlock(cupolas_vault_t *vault, const char *password)
 {
-    if (!vault || !password) {
+    char keyring_pw[256];
+    keyring_pw[0] = '\0';
+
+    if (!vault) {
         AIRY_LOG_ERROR("cupolas_vault_unlock: NULL parameter - vault=%p, password=%p", (void *)vault,
                   (void *)password);
         return AIRY_ERR_UNKNOWN;
+    }
+
+    /* O-11：口令缺席时由 OS keyring 后端选择逻辑取回。 */
+    if (!password) {
+        password = vault_password_from_keyring(vault->vault_id, keyring_pw, sizeof(keyring_pw));
+        if (!password) {
+            AIRY_LOG_ERROR("cupolas_vault_unlock: no password and keyring lookup failed for vault_id=%s",
+                      vault->vault_id ? vault->vault_id : "(null)");
+            return AIRY_ERR_UNKNOWN;
+        }
     }
 
     airy_rwlock_wrlock(&vault->lock);
@@ -315,17 +359,20 @@ int cupolas_vault_unlock(cupolas_vault_t *vault, const char *password)
         airy_rwlock_unlock(&vault->lock);
         AIRY_LOG_ERROR("cupolas_vault_unlock: key derivation failed for vault_id=%s",
                   vault->vault_id ? vault->vault_id : "(null)");
+        AIRY_MEMSET(keyring_pw, 0, sizeof(keyring_pw));
         return AIRY_ERR_UNKNOWN;
     }
 #else
     airy_rwlock_unlock(&vault->lock);
     AIRY_LOG_ERROR("cupolas_vault_unlock: crypto unavailable for vault_id=%s",
               vault->vault_id ? vault->vault_id : "(null)");
+    AIRY_MEMSET(keyring_pw, 0, sizeof(keyring_pw));
     return cupolas_VAULT_ERR_CRYPTO_UNAVAILABLE;
 #endif
     vault->is_locked = false;
     airy_rwlock_unlock(&vault->lock);
 
+    AIRY_MEMSET(keyring_pw, 0, sizeof(keyring_pw));
     return 0;
 }
 
