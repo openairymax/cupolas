@@ -4,7 +4,8 @@
 /**
  * @file cupolas_vault_io.c
  * @brief Import/export domain: encrypted vault export and import
- *        (AES-256-CBC container format).
+ *        (v2 AES-256-GCM container with per-entry tag; v1 CBC legacy
+ *        import kept for backward compatibility).
  */
 
 #include "airy_memory.h"
@@ -59,12 +60,24 @@ int cupolas_vault_export(cupolas_vault_t *vault, const char *export_path, const 
         return cupolas_ERR_NOT_FOUND;
     }
 
+#if VAULT_VERSION >= 2
+    /* v2：AES-256-GCM。nonce 12B，每条消息在循环内独立派生（SHA256
+     * (序号||file_iv)），防同 key+nonce 重用；tag 逐条写入提供完整性。 */
+    if (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1 ||
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) != 1) {
+        EVP_CIPHER_CTX_free(ctx);
+        fclose(f);
+        remove(export_path);
+        return cupolas_ERR_ALREADY_EXISTS;
+    }
+#else
     if (EVP_EncryptInit_ex(ctx, EVP_aes_256_cbc(), NULL, derived_key, derived_iv) != 1) {
         EVP_CIPHER_CTX_free(ctx);
         fclose(f);
         remove(export_path);
         return cupolas_ERR_ALREADY_EXISTS;
     }
+#endif
 
     uint32_t magic = VAULT_MAGIC;
     uint32_t version = VAULT_VERSION;
@@ -100,8 +113,27 @@ int cupolas_vault_export(cupolas_vault_t *vault, const char *export_path, const 
         int out_len = 0;
         int final_len = 0;
         uint8_t *encrypted_buf = (uint8_t *)AIRY_MALLOC(entry->encrypted_len + AES_BLOCK_SIZE);
+#if VAULT_VERSION >= 2
+        /* 每条消息独立 nonce = SHA256(序号_LE || file_iv)[0..11]：
+         * GCM 下共用 key+nonce 会彻底破坏机密性，严禁沿用 CBC 时代的
+         * 单一 file_iv。 */
+        uint8_t entry_nonce[12];
+        uint8_t nonce_digest[32];
+        uint8_t nonce_src[sizeof(uint32_t) + AES_IV_SIZE];
+        uint32_t entry_idx_le = (uint32_t)i;
+        AIRY_MEMCPY(nonce_src, &entry_idx_le, sizeof(entry_idx_le));
+        AIRY_MEMCPY(nonce_src + sizeof(entry_idx_le), derived_iv, AES_IV_SIZE);
+        SHA256(nonce_src, sizeof(nonce_src), nonce_digest);
+        AIRY_MEMCPY(entry_nonce, nonce_digest, sizeof(entry_nonce));
+
+        if (!encrypted_buf ||
+            EVP_EncryptInit_ex(ctx, NULL, NULL, derived_key, entry_nonce) != 1 ||
+            EVP_EncryptUpdate(ctx, encrypted_buf, &out_len, entry->encrypted_data,
+                              entry->encrypted_len) != 1) {
+#else
         if (!encrypted_buf || EVP_EncryptUpdate(ctx, encrypted_buf, &out_len, entry->encrypted_data,
                                                 entry->encrypted_len) != 1) {
+#endif
             AIRY_FREE(encrypted_buf);
             EVP_CIPHER_CTX_free(ctx);
             fclose(f);
@@ -120,6 +152,19 @@ int cupolas_vault_export(cupolas_vault_t *vault, const char *export_path, const 
         size_t total_encrypted = out_len + final_len;
         VAULT_FWRITE(&total_encrypted, sizeof(size_t), 1, f);
         VAULT_FWRITE(encrypted_buf, 1, total_encrypted, f);
+#if VAULT_VERSION >= 2
+        {
+            uint8_t file_tag[AES_GCM_TAG_SIZE];
+            if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, AES_GCM_TAG_SIZE, file_tag) != 1) {
+                AIRY_FREE(encrypted_buf);
+                EVP_CIPHER_CTX_free(ctx);
+                fclose(f);
+                remove(export_path);
+                return cupolas_ERR_ALREADY_EXISTS;
+            }
+            VAULT_FWRITE(file_tag, 1, AES_GCM_TAG_SIZE, f);
+        }
+#endif
         AIRY_FREE(encrypted_buf);
 
         VAULT_FWRITE(entry->iv, AES_IV_SIZE, 1, f);
@@ -266,6 +311,18 @@ int cupolas_vault_import(cupolas_vault_t *vault, const char *import_path, const 
         return cupolas_ERR_NOT_SUPPORTED;
     }
 
+#if VAULT_VERSION >= 2
+    if (version >= 2) {
+        /* v2 容器：GCM（nonce 12B，循环内按序号派生并逐条验 tag）。 */
+        if (EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) != 1 ||
+            EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) != 1) {
+            EVP_CIPHER_CTX_free(ctx);
+            fclose(f);
+            return cupolas_ERR_UNKNOWN;
+        }
+    } else
+#endif
+    /* v1 容器：CBC 旧格式，仅解密兼容。 */
     if (EVP_DecryptInit_ex(ctx, EVP_aes_256_cbc(), NULL, derived_key, derived_iv) != 1) {
         EVP_CIPHER_CTX_free(ctx);
         fclose(f);
@@ -278,9 +335,14 @@ int cupolas_vault_import(cupolas_vault_t *vault, const char *import_path, const 
         size_t id_len = 0;
         if (fread(&id_len, sizeof(size_t), 1, f) != 1)
             break;
+        /* 长度上限：损坏/恶意容器的巨额 id_len 此前直接进 AIRY_MALLOC */
+        if (id_len == 0 || id_len > VAULT_IMPORT_MAX_ID_LEN)
+            break;
 
         char *cred_id = (char *)AIRY_MALLOC(id_len + 1);
-        if (!cred_id || fread(cred_id, 1, id_len, f) != 1) {
+        /* 此处此前误写为 != 1：id_len>1 时逐条读取恒判失败，v1 容器
+         * 导入根本不可用。 */
+        if (!cred_id || fread(cred_id, 1, id_len, f) != id_len) {
             AIRY_FREE(cred_id);
             break;
         }
@@ -297,6 +359,11 @@ int cupolas_vault_import(cupolas_vault_t *vault, const char *import_path, const 
             AIRY_FREE(cred_id);
             break;
         }
+        /* 长度上限：enc_len 无上限同样可触发巨额 malloc。 */
+        if (enc_len > VAULT_IMPORT_MAX_ENC_LEN) {
+            AIRY_FREE(cred_id);
+            break;
+        }
 
         uint8_t *enc_data = (uint8_t *)AIRY_MALLOC(enc_len);
         if (!enc_data || fread(enc_data, 1, enc_len, f) != enc_len) {
@@ -309,9 +376,47 @@ int cupolas_vault_import(cupolas_vault_t *vault, const char *import_path, const 
 
         int out_len = 0;
         int final_len = 0;
-        uint8_t *decrypted = (uint8_t *)AIRY_MALLOC(enc_len + AES_BLOCK_SIZE);
-        if (!decrypted || EVP_DecryptUpdate(ctx, decrypted, &out_len, enc_data, enc_len) != 1 ||
-            EVP_DecryptFinal_ex(ctx, decrypted + out_len, &final_len) != 1) {
+        int dec_ok = 1;
+#if VAULT_VERSION >= 2
+        uint8_t file_tag[AES_GCM_TAG_SIZE];
+        uint8_t entry_nonce[12];
+        uint8_t nonce_digest[32];
+        uint8_t nonce_src[sizeof(uint32_t) + AES_IV_SIZE];
+        uint32_t entry_idx_le = i;
+        AIRY_MEMCPY(nonce_src, &entry_idx_le, sizeof(entry_idx_le));
+        AIRY_MEMCPY(nonce_src + sizeof(entry_idx_le), derived_iv, AES_IV_SIZE);
+        SHA256(nonce_src, sizeof(nonce_src), nonce_digest);
+        AIRY_MEMCPY(entry_nonce, nonce_digest, sizeof(entry_nonce));
+        if (version >= 2) {
+            if (fread(file_tag, 1, AES_GCM_TAG_SIZE, f) != AES_GCM_TAG_SIZE ||
+                EVP_DecryptInit_ex(ctx, NULL, NULL, derived_key, entry_nonce) != 1) {
+                dec_ok = 0;
+            }
+        }
+#endif
+        uint8_t *decrypted = dec_ok ? (uint8_t *)AIRY_MALLOC(enc_len + AES_BLOCK_SIZE) : NULL;
+        if (!dec_ok || !decrypted ||
+            EVP_DecryptUpdate(ctx, decrypted, &out_len, enc_data, enc_len) != 1) {
+            dec_ok = 0;
+        }
+#if VAULT_VERSION >= 2
+        else if (version >= 2) {
+            /* SET_TAG 后 Final 校验失败 = 容器被篡改或密码错误。
+             * CBC 时代该篡改完全不可检测（无认证）。 */
+            if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, AES_GCM_TAG_SIZE, file_tag) != 1 ||
+                EVP_DecryptFinal_ex(ctx, decrypted + out_len, &final_len) != 1) {
+                dec_ok = 0;
+                AIRY_LOG_WARN("[VAULT] Import: entry %u tag mismatch "
+                              "(tampered container or wrong password)",
+                              (unsigned)i);
+            }
+        }
+#endif
+        else if (EVP_DecryptFinal_ex(ctx, decrypted + out_len, &final_len) != 1) {
+            dec_ok = 0;
+        }
+
+        if (!dec_ok) {
             AIRY_FREE(cred_id);
             cred_id = NULL;
             AIRY_FREE(enc_data);

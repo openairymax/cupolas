@@ -37,13 +37,20 @@
 #endif
 
 #define VAULT_MAGIC 0x564C5453 /* "VLTS" */
-#define VAULT_VERSION 1
+/* v2：导出容器由 AES-256-CBC（无认证，可被翻转/截断而不被发现）升级为
+ * AES-256-GCM（per-entry tag，完整性可验）；nonce 12B 按序号派生防重用。
+ * v1 容器仍可导入（CBC 旧格式，仅解密兼容）。 */
+#define VAULT_VERSION 2
 #define MAX_CREDENTIALS 1024
 #define AES_KEY_SIZE 32
 #define AES_IV_SIZE 16
 #define AES_GCM_TAG_SIZE 16
 #define SALT_SIZE 32
 #define MAX_ACL_ENTRIES_PER_CREDENTIAL 64
+/* 导入长度上限：容器内长度字段此前无上限，损坏/恶意文件可经
+ * AIRY_MALLOC(id_len)/AIRY_MALLOC(enc_len) 触发巨额分配。 */
+#define VAULT_IMPORT_MAX_ID_LEN 4096u
+#define VAULT_IMPORT_MAX_ENC_LEN (1024u * 1024u)
 
 #define VAULT_OOM_PREALLOC_SLOTS 16
 #define VAULT_OOM_PREALLOC_DATA_SIZE 4096
