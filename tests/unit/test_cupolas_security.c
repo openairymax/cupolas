@@ -462,6 +462,59 @@ void test_network_security_module(void)
 }
 
 /* ========================================================================
+ * 7. CFI Indirect-Transfer Tests (mechanism-level behavior)
+ * ======================================================================== */
+
+static int cfi_probe_fn(void)
+{
+    return 42;
+}
+
+static int cfi_probe_fn2(void)
+{
+    return 43;
+}
+
+static void test_integrity_cb(int rc)
+{
+    (void)rc;
+}
+
+/* CFI 间接转移机制行为：登记→放行、目标不符→拒绝、未登记→拒绝。
+ * 此前 verify_transfer 全仓零行为测试（宣称的 CFI 保护无证据）。 */
+void test_cfi_indirect_transfer(void)
+{
+    printf("\n=== CFI Indirect Transfer Tests ===\n");
+
+    cupolas_cfi_config_t cfg = {.enable_cfi = true};
+    TEST_ASSERT(cupolas_cfi_enable(&cfg) == 0, "cfi_enable",
+                "Should enable CFI (resets registry)");
+
+    TEST_ASSERT(cupolas_cfi_register_target((void *)&cfi_probe_fn, (void *)&cfi_probe_fn) == 0,
+                "cfi_register", "Should register source->target pair");
+
+    /* 合法转移放行 */
+    TEST_ASSERT(cupolas_cfi_verify_transfer((void *)&cfi_probe_fn, (void *)&cfi_probe_fn) == 1,
+                "cfi_verify_allowed", "Registered transfer should be allowed");
+
+    /* 目标不符拒绝（source 登记指向 fn，却试图转移到 fn2） */
+    TEST_ASSERT(cupolas_cfi_verify_transfer((void *)&cfi_probe_fn, (void *)&cfi_probe_fn2) == 0,
+                "cfi_verify_wrong_target", "Mismatched target should be rejected");
+
+    /* 未登记 source 拒绝 */
+    TEST_ASSERT(cupolas_cfi_verify_transfer((void *)&cfi_probe_fn2, (void *)&cfi_probe_fn2) == 0,
+                "cfi_verify_unregistered", "Unregistered source should be rejected");
+
+    /* 完整性违规回调登记（dome 生产装配路径：登记后 rtp_fail 的间接
+     * 调用才有合法 CFI 目标可校验）。NULL 登记不清注册表（解除挂钩）。 */
+    TEST_ASSERT(cupolas_integ_set_cb(test_integrity_cb) == 0, "integ_set_cb",
+                "Should register integrity violation callback");
+    TEST_ASSERT(cupolas_cfi_verify_transfer(
+                    (void *)((char *)0 + (size_t)0), (void *)((char *)0 + (size_t)0)) == 0,
+                "cfi_verify_null_source", "NULL source should be rejected");
+}
+
+/* ========================================================================
  * Main Test Runner
  * ======================================================================== */
 
@@ -481,6 +534,7 @@ int main(int argc, char *argv[])
     test_entitlements_module();
     test_runtime_protection_module();
     test_network_security_module();
+    test_cfi_indirect_transfer();
 
     /* Print summary */
     printf("\n========================================\n");

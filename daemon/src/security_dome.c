@@ -208,6 +208,18 @@ cupolas_vault_t *cupolas_dome_vault(void)
 /* 共享引导：daemon_security + cupolas 四层（sanitizer/workbench/audit）。
  * pep_mode=1 时跳过 vault/entitlements/net_security（PDP 集中持有，
  * PEP 经 RPC 转发访问——0.1.9 M2 §3.2）。 */
+#ifndef _WIN32
+/* 自检完整性违规升级回调：经 cupolas_integ_set_cb 登记为合法 CFI 目标，
+ * rtp_fail 间接调用前会校验该转移（未登记/被篡改的目标拒执行并记违规）。
+ * 此前该 setter 全仓零调用，rtp_fail 的 CFI 校验从未有真实消费方。 */
+static void dome_integrity_cb(int rc)
+{
+    SVC_LOG_ERROR("dome_integrity_cb: self-integrity check failed (rc=%d) — "
+                  "violation escalated by runtime protection",
+                  rc);
+}
+#endif
+
 static airy_err_t dome_bootstrap(const char *daemon_name, int pep_mode)
 {
     if (!daemon_name) {
@@ -273,10 +285,11 @@ static airy_err_t dome_bootstrap(const char *daemon_name, int pep_mode)
     }
 
 #ifndef _WIN32
-    /* 运行时防护生产接入：安装真实 seccomp BPF 拒绝清单（默认放行未列出
-     * syscall）。此前 cupolas_runtime_protect_enable 全仓零生产调用，
-     * 宣称的 seccomp 沙箱是空壳。AIRY_CUPOLAS_RUNTIME_PROTECT=0 可关闭。 */
     {
+        /* 运行时防护生产接入：真实 seccomp BPF 拒绝清单（默认放行未列出
+         * syscall）+ CFI 间接转移校验（违规回调登记为合法 CFI 目标，由
+         * rtp_fail 消费）。AIRY_CUPOLAS_RUNTIME_PROTECT=0 为显式
+         * kill-switch：不再静默，记录 WARN 后关闭。缺省开启。 */
         const char *rtp_off = getenv("AIRY_CUPOLAS_RUNTIME_PROTECT");
         if (!rtp_off || strcmp(rtp_off, "0") != 0) {
             static const char *const rtp_denied[] = {"ptrace", "bpf",   "mount", "umount2",
@@ -289,6 +302,11 @@ static airy_err_t dome_bootstrap(const char *daemon_name, int pep_mode)
             rtp_cfg.seccomp.default_action = 0; /* 默认放行 */
             rtp_cfg.seccomp.denied_syscalls = rtp_denied;
             rtp_cfg.seccomp.denied_count = sizeof(rtp_denied) / sizeof(rtp_denied[0]);
+            /* CFI：启用间接转移校验（enable 内部自检 verify 路径），并把
+             * 完整性违规回调登记为合法转移目标——rtp_fail 的校验自此有
+             * 真实生产消费方。set_cb 必须在 enable 之后（cfi_enable 会
+             * 清零注册表）。 */
+            rtp_cfg.cfi.enable_cfi = true;
 
             int rtp_rc = cupolas_runtime_protect_enable(&rtp_cfg);
             if (rtp_rc != 0) {
@@ -298,8 +316,23 @@ static airy_err_t dome_bootstrap(const char *daemon_name, int pep_mode)
                 (void)cupolas_cleanup();
                 return AIRY_ERR_STATE_ERROR;
             }
-            SVC_LOG_INFO("dome_bootstrap: runtime protection (seccomp BPF + CFI) enabled "
-                         "for daemon='%s'",
+            int cb_rc = cupolas_integ_set_cb(dome_integrity_cb);
+            if (cb_rc != 0) {
+                SVC_LOG_ERROR("dome_bootstrap: integrity callback registration FAILED "
+                              "for daemon='%s' (rc=%d) — refusing to run with "
+                              "unmonitored CFI violations",
+                              daemon_name, cb_rc);
+                (void)cupolas_cleanup();
+                return AIRY_ERR_STATE_ERROR;
+            }
+            SVC_LOG_INFO("dome_bootstrap: runtime protection (seccomp BPF denial list "
+                         "+ CFI indirect-transfer checks) enabled for daemon='%s'",
+                         daemon_name);
+        } else {
+            SVC_LOG_WARN("dome_bootstrap: runtime protection DISABLED via "
+                         "AIRY_CUPOLAS_RUNTIME_PROTECT=0 for daemon='%s' — "
+                         "running WITHOUT seccomp denial list / CFI checks "
+                         "(explicit operator override)",
                          daemon_name);
         }
     }

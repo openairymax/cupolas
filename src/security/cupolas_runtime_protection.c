@@ -185,11 +185,9 @@ int cupolas_runtime_protect_enable(const cupolas_runtime_protect_config_t *manag
         int result = cupolas_cfi_enable(&g_runtime_prot.manager.cfi);
         if (result != 0)
             return result;
-    }
-
-    /* CFI 注册表启动自检：登记一个内部目标并验证一次，使 CFI 校验进入
-     * 真实启用路径（此前 cfi_verify_transfer 全仓零调用）。 */
-    {
+        /* CFI 启用自检：注册表刚清零，登记一个内部目标并验证一次，证明
+         * verify 机制可用。真实生产消费方由宿主随后经 cupolas_integ_set_cb
+         * 登记（rtp_fail 间接转移前的校验）。 */
         static int cfi_probe;
         void *probe_target = (void *)&cupolas_record_violation;
         if (cupolas_cfi_register_target((void *)&cfi_probe, probe_target) != 0)
