@@ -276,8 +276,14 @@ int audit_rotator_write(audit_rotator_t *rotator, const audit_entry_t *entry)
     airy_mtx_lock(&rotator->lock);
 
     if (rotator->no_file_mode) {
-        airy_mtx_unlock(&rotator->lock);
-        return cupolas_OK;
+        /* 审计事件是安全追踪证据（哈希链），不允许静默吞掉：每次写入
+         * 做一次重开尝试（目录/磁盘恢复后自动脱离 no_file_mode），
+         * 仍无文件则显式失败，由调用方记 CRITICAL 与 total_failed。 */
+        cupolas_audit_open_current_file(rotator);
+        if (rotator->no_file_mode) {
+            airy_mtx_unlock(&rotator->lock);
+            return cupolas_ERROR_IO;
+        }
     }
 
     if (!rotator->fp) {
@@ -318,24 +324,33 @@ int audit_rotator_write(audit_rotator_t *rotator, const audit_entry_t *entry)
                  cupolas_audit_event_type_str(entry->type), esc_agent, esc_action, esc_resource,
                  esc_detail, entry->result, entry->prev_hash[0] ? entry->prev_hash : "",
                  entry->curr_hash[0] ? entry->curr_hash : "");
-    fputs(line_buf, rotator->fp);
-
-    if (written > 0) {
-        rotator->current_size += (size_t)written;
-        /* P2-5：审计日志是安全追踪证据（哈希链），fflush 只刷到内核页
-         * 缓存；写后 fsync 保证落盘，断电/崩溃不丢审计事件。 */
-        if (fflush(rotator->fp) == 0) {
-#ifdef _WIN32
-            _commit(_fileno(rotator->fp));
-#else
-            fsync(fileno(rotator->fp));
-#endif
-        }
+    /* 截断行会破坏 JSON 与哈希链的可验证性；fputs/fflush 失败此前被
+     * 静默吞掉（磁盘满时审计事件无声丢失），一律显式报错。 */
+    if (written <= 0 || written >= (int)sizeof(line_buf)) {
+        airy_mtx_unlock(&rotator->lock);
+        return cupolas_ERROR_IO;
     }
+    if (fputs(line_buf, rotator->fp) < 0) {
+        airy_mtx_unlock(&rotator->lock);
+        return cupolas_ERROR_IO;
+    }
+
+    rotator->current_size += (size_t)written;
+    /* P2-5：审计日志是安全追踪证据（哈希链），fflush 只刷到内核页
+     * 缓存；写后 fsync 保证落盘，断电/崩溃不丢审计事件。 */
+    if (fflush(rotator->fp) != 0) {
+        airy_mtx_unlock(&rotator->lock);
+        return cupolas_ERROR_IO;
+    }
+#ifdef _WIN32
+    _commit(_fileno(rotator->fp));
+#else
+    fsync(fileno(rotator->fp));
+#endif
 
     airy_mtx_unlock(&rotator->lock);
 
-    return written > 0 ? cupolas_OK : cupolas_ERROR_IO;
+    return cupolas_OK;
 }
 
 int audit_rotator_rotate(audit_rotator_t *rotator)
