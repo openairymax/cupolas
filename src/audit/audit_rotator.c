@@ -342,11 +342,18 @@ int audit_rotator_write(audit_rotator_t *rotator, const audit_entry_t *entry)
         airy_mtx_unlock(&rotator->lock);
         return cupolas_ERROR_IO;
     }
+    int sync_rc;
 #ifdef _WIN32
-    _commit(_fileno(rotator->fp));
+    sync_rc = _commit(_fileno(rotator->fp));
 #else
-    fsync(fileno(rotator->fp));
+    sync_rc = fsync(fileno(rotator->fp));
 #endif
+    /* 落盘失败与 fflush 失败同等级：此前返回值被丢弃，I/O 错误下审计
+     * 事件被当作已写入。 */
+    if (sync_rc != 0) {
+        airy_mtx_unlock(&rotator->lock);
+        return cupolas_ERROR_IO;
+    }
 
     airy_mtx_unlock(&rotator->lock);
 
