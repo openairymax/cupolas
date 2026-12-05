@@ -447,8 +447,9 @@ int cupolas_verify_data(const uint8_t *expected_hash);
 
 /**
  * @brief Set integrity check callback
- * @param[in] callback Callback function
- * @return 0 on success, negative on failure
+ * @param[in] callback Callback function (NULL clears the callback)
+ * @return 0 on success, negative on failure (AIRY_EINVAL when the CFI target
+ *         table is full: the callback is NOT installed in that case)
  * @note Thread-safe: Safe to call from multiple threads
  * @reentrant No
  */

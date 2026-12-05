@@ -512,6 +512,29 @@ void test_cfi_indirect_transfer(void)
     TEST_ASSERT(cupolas_cfi_verify_transfer(
                     (void *)((char *)0 + (size_t)0), (void *)((char *)0 + (size_t)0)) == 0,
                 "cfi_verify_null_source", "NULL source should be rejected");
+
+    /* 回调安装失败路径：填满 CFI 表后 set_cb 必须返回负值，而不是返回 0
+     * 让调用方误以为回调已装上（此时 rtp_fail 的 CFI 校验必失败，回调
+     * 永不触发且每次完整性失败都多记一笔 CFI 违例）。NULL 清除路径不
+     * 走注册，仍应成功。最后重置注册表并恢复挂钩。注册表只存/比指针，
+     * 用字节数组元素地址当互异 source 即可，无需强转函数指针。 */
+    static uint8_t cfi_fill_sources[8192];
+    int fill_rc = 0;
+    int fill_iter = 0;
+    while (fill_rc == 0 && fill_iter < (int)sizeof(cfi_fill_sources)) {
+        fill_rc = cupolas_cfi_register_target(&cfi_fill_sources[fill_iter], (void *)&cfg);
+        fill_iter++;
+    }
+    TEST_ASSERT(fill_rc != 0, "integ_set_cb_table_full_precondition",
+                "Filling the CFI table should eventually fail");
+    TEST_ASSERT(cupolas_integ_set_cb(test_integrity_cb) < 0, "integ_set_cb_register_failed",
+                "set_cb must report CFI registration failure instead of 0");
+    TEST_ASSERT(cupolas_integ_set_cb(NULL) == 0, "integ_set_cb_clear",
+                "Clearing the callback needs no CFI slot and should succeed");
+    TEST_ASSERT(cupolas_cfi_enable(&cfg) == 0, "cfi_enable_refill",
+                "Should reset the registry after the fill loop");
+    TEST_ASSERT(cupolas_integ_set_cb(test_integrity_cb) == 0, "integ_set_cb_reinstall",
+                "Should re-register integrity violation callback after reset");
 }
 
 /* ========================================================================

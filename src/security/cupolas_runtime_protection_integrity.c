@@ -28,6 +28,7 @@
 #include "cupolas_runtime_protection_internal.h"
 
 #include "airy_memory.h"
+#include "logging.h"
 #include "string_compat.h"
 
 #include <stdio.h>
@@ -378,13 +379,26 @@ int cupolas_integ_enable(const cupolas_integrity_config_t *config)
 
 int cupolas_integ_set_cb(void (*callback)(int result))
 {
+    if (!callback) {
+        airy_mtx_lock(&g_runtime_prot.lock);
+        g_runtime_prot.integrity_callback = NULL;
+        airy_mtx_unlock(&g_runtime_prot.lock);
+        return 0;
+    }
+
+    /* 先登记为合法 CFI 目标，再安装：rtp_fail 调用前会验证该转移。CFI
+     * 表满时注册失败（AIRY_EINVAL）——此前先安装后忽略注册结果，回调
+     * 永不触发，且每次完整性失败都会多记一笔 CFI 违例。 */
+    int rc = cupolas_cfi_register_target(&g_runtime_prot.integrity_callback, (void *)callback);
+    if (rc != 0) {
+        AIRY_LOG_ERROR("cupolas_integ_set_cb: CFI register failed rc=%d, callback not installed", rc);
+        return rc;
+    }
+
     airy_mtx_lock(&g_runtime_prot.lock);
     g_runtime_prot.integrity_callback = callback;
     airy_mtx_unlock(&g_runtime_prot.lock);
 
-    /* 登记为合法 CFI 目标；rtp_fail 调用前会验证该转移。 */
-    if (callback)
-        (void)cupolas_cfi_register_target(&g_runtime_prot.integrity_callback, (void *)callback);
     return 0;
 }
 
