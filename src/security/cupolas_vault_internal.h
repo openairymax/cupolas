@@ -37,10 +37,11 @@
 #endif
 
 #define VAULT_MAGIC 0x564C5453 /* "VLTS" */
-/* v2：导出容器由 AES-256-CBC（无认证，可被翻转/截断而不被发现）升级为
- * AES-256-GCM（per-entry tag，完整性可验）；nonce 12B 按序号派生防重用。
- * v1 容器仍可导入（CBC 旧格式，仅解密兼容）。 */
-#define VAULT_VERSION 2
+/* v3：在 v2（AES-256-GCM per-entry tag、12B 序号派生 nonce）基础上，导出
+ * 容器随 iv/salt 一并携带条目自身的 GCM tag——retrieve() 以 SET_TAG 解密，
+ * v2 容器缺它，导入后的条目全部不可解。v1（CBC）与 v2 容器导入时明确拒绝
+ * （cupolas_ERR_NOT_SUPPORTED），不再静默导入 0 条。 */
+#define VAULT_VERSION 3
 #define MAX_CREDENTIALS 1024
 #define AES_KEY_SIZE 32
 #define AES_IV_SIZE 16
@@ -50,6 +51,8 @@
 /* 导入长度上限：容器内长度字段此前无上限，损坏/恶意文件可经
  * AIRY_MALLOC(id_len)/AIRY_MALLOC(enc_len) 触发巨额分配。 */
 #define VAULT_IMPORT_MAX_ID_LEN 4096u
+/* agent_id / metadata 字符串上限（与旧导入路径的 65536 上限一致）。 */
+#define VAULT_IMPORT_MAX_FIELD_LEN 65535u
 #define VAULT_IMPORT_MAX_ENC_LEN (1024u * 1024u)
 
 #define VAULT_OOM_PREALLOC_SLOTS 16

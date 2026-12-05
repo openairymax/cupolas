@@ -387,7 +387,12 @@ int cupolas_vault_export(cupolas_vault_t *vault, const char *export_path, const 
  * @param[in] import_path Import path
  * @param[in] password Decryption password
  * @param[in] agent_id Requesting Agent ID
- * @return 0 on success, negative on failure
+ * @return number of imported entries (>= 0); a wrong password or a tampered
+ *         container stops at the failing entry and returns the count imported
+ *         so far (0 for a bad password). Negative on failure; containers older
+ *         than the current format version are rejected with
+ *         cupolas_ERR_NOT_SUPPORTED (their entries carry no at-rest tag and
+ *         could never be retrieved after import).
  * @note Thread-safe: Safe to call from multiple threads (but not concurrently with other
  * operations)
  * @reentrant No

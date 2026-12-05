@@ -7,12 +7,14 @@
  */
 
 #include "platform.h"
+#include "security/cupolas_error.h"
 #include "security/cupolas_vault.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int tests_run = 0;
 static int tests_passed = 0;
@@ -235,27 +237,124 @@ TEST(test_vault_list)
     teardown_vault();
 }
 
+/* 导出容器 v3 布局（见 cupolas_vault_io.c 文件头）：
+ *   header : magic(4) | version(4) | file_salt(32) | export_time(time_t) |
+ *            agent_id_len(size_t) | agent_id | cred_count(4)
+ *   entry  : id_len(size_t) | cred_id | type | plain_len(8) | cipher_len(8) |
+ *            ciphertext | file_tag | iv | tag | salt | acl | metadata     */
+#define VAULT_HDR_SALT_SIZE 32u
+
+static size_t vault_test_first_cipher_offset(void)
+{
+    return sizeof(uint32_t) * 2 + VAULT_HDR_SALT_SIZE + sizeof(time_t) + sizeof(size_t) +
+           strlen("test_agent") + sizeof(uint32_t) + sizeof(size_t) + strlen("export_test") +
+           sizeof(cupolas_vault_cred_type_t) + sizeof(size_t) * 2;
+}
+
+static void vault_test_close(cupolas_vault_t *v)
+{
+    if (v)
+        cupolas_vault_close(v);
+}
+
 TEST(test_vault_export_import)
 {
     int result = setup_vault();
     ASSERT(result == 0, "Vault setup should succeed");
 
-    const uint8_t *secret = (const uint8_t *)"export_secret_value";
-    cupolas_vault_store(g_vault, "export_test", CUPOLAS_VAULT_CRED_PASSWORD, secret,
-                        strlen((const char *)secret), NULL);
+    const char *cred_id = "export_test";
+    const uint8_t *secret = (const uint8_t *)"s3cr3t-value";
+    size_t secret_len = strlen((const char *)secret);
+    int store_result = cupolas_vault_store(g_vault, cred_id, CUPOLAS_VAULT_CRED_PASSWORD, secret,
+                                           secret_len, NULL);
+    ASSERT(store_result == 0, "Store for export should succeed");
 
-    int export_result = cupolas_vault_export(g_vault, AIRY_TMP_DIR "/cupolas_export.enc",
-                                             "export_pass", "test_agent");
-    if (export_result == 0) {
-        printf("Export succeeded");
-        int import_result = cupolas_vault_import(g_vault, AIRY_TMP_DIR "/cupolas_export.enc",
-                                                 "export_pass", "test_agent");
-        if (import_result == 0) {
-            printf("Import succeeded");
-        }
-    } else {
-        printf("Export skipped");
-    }
+    const char *path = AIRY_TMP_DIR "/cupolas_export.enc";
+    remove(path);
+    int export_result = cupolas_vault_export(g_vault, path, "export_pass", "test_agent");
+    ASSERT(export_result == 0, "Export should succeed");
+
+    /* 导入到独立的 vault 上下文：同名同口令派生同一 master key，导入的
+     * 内存态密文才能被 retrieve 解密；也避开同 ID 追加路径。 */
+    cupolas_vault_t *imported_vault = NULL;
+    result = cupolas_vault_open("test_vault", "test_password", &imported_vault);
+    ASSERT(result == 0, "Import vault open should succeed");
+    ASSERT(imported_vault != NULL, "Import vault context should not be NULL");
+
+    int import_result = cupolas_vault_import(imported_vault, path, "export_pass", "test_agent");
+    ASSERT(import_result == 1, "Import should return exactly one entry");
+    ASSERT(cupolas_vault_exists(imported_vault, cred_id), "Imported entry should exist");
+
+    /* 导出未带 ACL：授予 READ 后 retrieve 必须还原出原明文——这是 v2
+     * 缺 tag 时失败的路径（SET_TAG 用零 tag → 解密失败）。 */
+    int grant_result = cupolas_vault_grant_access(imported_vault, cred_id, "test_agent",
+                                                  CUPOLAS_VAULT_OP_READ, 0);
+    ASSERT(grant_result == 0, "Grant READ on imported entry should succeed");
+
+    uint8_t retrieved[64];
+    size_t retrieved_len = sizeof(retrieved);
+    int retrieve_result =
+        cupolas_vault_retrieve(imported_vault, cred_id, "test_agent", retrieved, &retrieved_len);
+    ASSERT(retrieve_result == 0, "Imported entry should decrypt with the vault master key");
+    ASSERT(retrieved_len == secret_len, "Imported length should match");
+    ASSERT(memcmp(retrieved, secret, secret_len) == 0, "Imported plaintext should match original");
+    vault_test_close(imported_vault);
+
+    /* 错误口令：PBKDF2 派生不同 key → GCM tag 失配 → 0 条，且不得入表 */
+    cupolas_vault_t *wrong_pw_vault = NULL;
+    result = cupolas_vault_open("test_vault", "test_password", &wrong_pw_vault);
+    ASSERT(result == 0, "Wrong-password vault open should succeed");
+    import_result = cupolas_vault_import(wrong_pw_vault, path, "wrong_pass", "test_agent");
+    ASSERT(import_result == 0, "Wrong password must import zero entries");
+    ASSERT(!cupolas_vault_exists(wrong_pw_vault, cred_id), "Wrong password must not install an entry");
+    vault_test_close(wrong_pw_vault);
+
+    /* 读回容器，构造「篡改首条密文」与「v2 头」两个变体 */
+    FILE *f = fopen(path, "rb");
+    ASSERT(f != NULL, "Exported container should be readable");
+    uint8_t buf[4096];
+    size_t n = fread(buf, 1, sizeof(buf), f);
+    fclose(f);
+    ASSERT(n > 0 && n < sizeof(buf), "Exported container should fit the read buffer");
+
+    size_t cipher_off = vault_test_first_cipher_offset();
+    ASSERT(cipher_off < n, "Computed ciphertext offset should be inside the container");
+    buf[cipher_off] ^= 0xFF;
+
+    const char *tampered_path = AIRY_TMP_DIR "/cupolas_export_tampered.enc";
+    f = fopen(tampered_path, "wb");
+    ASSERT(f != NULL, "Tampered container should be writable");
+    ASSERT(fwrite(buf, 1, n, f) == n, "Tampered container write should complete");
+    fclose(f);
+
+    cupolas_vault_t *tampered_vault = NULL;
+    result = cupolas_vault_open("test_vault", "test_password", &tampered_vault);
+    ASSERT(result == 0, "Tampered-container vault open should succeed");
+    import_result = cupolas_vault_import(tampered_vault, tampered_path, "export_pass", "test_agent");
+    ASSERT(import_result == 0, "Tampered ciphertext must import zero entries");
+    ASSERT(!cupolas_vault_exists(tampered_vault, cred_id), "Tampered container must not install an entry");
+    vault_test_close(tampered_vault);
+
+    /* v2 头：显式 NOT_SUPPORTED，而不是静默 0 条 */
+    uint32_t v2_version = 2;
+    memcpy(buf + sizeof(uint32_t), &v2_version, sizeof(v2_version));
+    const char *v2_path = AIRY_TMP_DIR "/cupolas_export_v2.enc";
+    f = fopen(v2_path, "wb");
+    ASSERT(f != NULL, "v2 container should be writable");
+    ASSERT(fwrite(buf, 1, n, f) == n, "v2 container write should complete");
+    fclose(f);
+
+    cupolas_vault_t *v2_vault = NULL;
+    result = cupolas_vault_open("test_vault", "test_password", &v2_vault);
+    ASSERT(result == 0, "v2-container vault open should succeed");
+    import_result = cupolas_vault_import(v2_vault, v2_path, "export_pass", "test_agent");
+    ASSERT(import_result == cupolas_ERR_NOT_SUPPORTED, "v2 container must be rejected with NOT_SUPPORTED");
+    ASSERT(!cupolas_vault_exists(v2_vault, cred_id), "v2 container must not install an entry");
+    vault_test_close(v2_vault);
+
+    remove(path);
+    remove(tampered_path);
+    remove(v2_path);
 
     teardown_vault();
 }
